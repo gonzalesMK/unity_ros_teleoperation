@@ -35,29 +35,46 @@ namespace RSL.Sensors.Pose
         public Slider sizeSlider;
         private Mesh _mesh;
         public Transform _parent;
-        private Quaternion _rotation = Quaternion.Euler(90, 0, 0);
         private bool _enabled = true;
+        private bool _hasPose = false;
         private Vector4[] _ptArray;
         private Vector4[] _rotArray;
 
-
+        // The arrow mesh points along Unity +z (ROS +x). Each axis arrow is turned onto its
+        // ROS axis in the pose's own frame and coloured like RViz: x red, y green, z blue.
+        private static readonly Quaternion[] AxisRotations =
+        {
+            Quaternion.identity,          // ROS +x = Unity +z
+            Quaternion.Euler(0, -90, 0),  // ROS +y = Unity -x
+            Quaternion.Euler(-90, 0, 0),  // ROS +z = Unity +y
+        };
+        private static readonly Color[] AxisColors = { Color.red, Color.green, Color.blue };
 
         public float scale = 1.0f;
         public float arrowRadius = 0.25f;
         public int arrowSides = 10;
+        [Tooltip("Draw the pose as red/green/blue x/y/z axes instead of a single arrow along x.")]
+        public bool showAxes = true;
+        [Tooltip("Arrow thickness used for each axis when showAxes is on.")]
+        public float axisRadius = 0.1f;
+
+        // Fixed at spawn: the GPU buffers are sized for it, so a later showAxes change waits for a respawn.
+        private bool _axes;
+        private int InstanceCount => _axes ? AxisRotations.Length : 1;
 
         public void Awake()
         {
             _msgType = "geometry_msgs/PoseStamped";
             _ros = UvgRosConnection.GetOrCreateInstance();
-            _mesh = LidarUtils.MakeArrow(arrowRadius, arrowSides);
+            _axes = showAxes;
+            _mesh = LidarUtils.MakeArrow(_axes ? axisRadius : arrowRadius, arrowSides);
 
             _meshTriangles = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _mesh.triangles.Length, 4);
             _meshTriangles.SetData(_mesh.triangles);
             _meshVertices = new GraphicsBuffer(GraphicsBuffer.Target.Structured, _mesh.vertices.Length, 12);
             _meshVertices.SetData(_mesh.vertices);
-            _ptData = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 16);
-            _rotData = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 16);
+            _ptData = new GraphicsBuffer(GraphicsBuffer.Target.Structured, InstanceCount, 16);
+            _rotData = new GraphicsBuffer(GraphicsBuffer.Target.Structured, InstanceCount, 16);
 
             _renderParams = new RenderParams(arrowMaterial);
             _renderParams.worldBounds = new Bounds(Vector3.zero, Vector3.one * 100);
@@ -69,14 +86,9 @@ namespace RSL.Sensors.Pose
             _renderParams.matProps.SetBuffer("_Positions", _meshVertices);
             _renderParams.matProps.SetBuffer("_RotationData", _rotData);
 
-            _ptArray = new Vector4[1];
-            _ptArray[0] = new Vector4(0, 0, 0, LidarUtils.PackRGBA(new Color(1, 0, 0, 1)));
-            _ptData.SetData(_ptArray);
-
-            _rotArray = new Vector4[1];
-            _rotData.SetData(_rotArray);
-
-            
+            _ptArray = new Vector4[InstanceCount];
+            _rotArray = new Vector4[InstanceCount];
+            SetPose(Vector3.zero, Quaternion.identity);
 
             topicDropdown.ClearOptions();
             topicDropdown.onValueChanged.AddListener((value) => { OnTopicSelected(value); });
@@ -86,12 +98,25 @@ namespace RSL.Sensors.Pose
 
         private void Update()
         {
-            if (_enabled && _mesh != null)
+            if (_enabled && _hasPose && _mesh != null)
             {
                 Transform t = _parent == null ? this.transform : _parent;
                 _renderParams.matProps.SetMatrix("_ObjectToWorld", t.localToWorldMatrix);
-                Graphics.RenderPrimitivesIndexed(_renderParams, MeshTopology.Triangles, _meshTriangles, _meshTriangles.count, (int)_mesh.GetIndexStart(0), 1);
+                Graphics.RenderPrimitivesIndexed(_renderParams, MeshTopology.Triangles, _meshTriangles, _meshTriangles.count, (int)_mesh.GetIndexStart(0), InstanceCount);
             }
+        }
+
+        private void SetPose(Vector3 position, Quaternion rotation)
+        {
+            for (int i = 0; i < InstanceCount; i++)
+            {
+                Color color = _axes ? AxisColors[i] : Color.red;
+                Quaternion r = _axes ? rotation * AxisRotations[i] : rotation;
+                _ptArray[i] = new Vector4(position.x, position.y, position.z, LidarUtils.PackRGBA(color));
+                _rotArray[i] = new Vector4(r.x, r.y, r.z, r.w);
+            }
+            _ptData.SetData(_ptArray);
+            _rotData.SetData(_rotArray);
         }
 
         public void OnTopicSelected(int value)
@@ -129,6 +154,7 @@ namespace RSL.Sensors.Pose
                 _ros.Unsubscribe(topicName);
                 topicName = null;
             }
+            _hasPose = false;
             if (newTopic == null)
             {
                 Debug.Log("Disabling Pose display");
@@ -175,16 +201,8 @@ namespace RSL.Sensors.Pose
                 }
             }
 
-            Vector3 t = msg.pose.position.From<FLU>();
-            _rotation = msg.pose.orientation.From<FLU>();
-            _ptArray[0].x = t.x;
-            _ptArray[0].y = t.y;
-            _ptArray[0].z = t.z;
-            _ptData.SetData(_ptArray);
-
-            _rotArray[0] = new Vector4(_rotation.x, _rotation.y, _rotation.z, _rotation.w);
-            _rotData.SetData(_rotArray);
-
+            SetPose(msg.pose.position.From<FLU>(), msg.pose.orientation.From<FLU>());
+            _hasPose = true;
         }
 
         public void OnSizeUpdate(float size)
@@ -204,6 +222,8 @@ namespace RSL.Sensors.Pose
             _meshVertices = null;
             _ptData?.Dispose();
             _ptData = null;
+            _rotData?.Dispose();
+            _rotData = null;
         }
 
         public override void ToggleTrack(int mode)
