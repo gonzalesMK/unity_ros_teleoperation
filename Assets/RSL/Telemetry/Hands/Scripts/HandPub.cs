@@ -113,7 +113,8 @@ namespace RSL.Telemetry.Hands
                 _nextSubsystemCheck = Time.unscaledTime + 1f;
                 TryBindHandSubsystem();
             }
-            if(activeController != null && activeController.ReadValue<float>() > 0.5f)
+            // The left grip opens the constraint menu when there is one, so it no longer sends Closed_Fist.
+            if(activeController != null && activeController.ReadValue<float>() > 0.5f && !RSL.Telemetry.Headset.ConstraintMenu.OwnsLeftGrip)
             {
                 PubActiveController();
             } else {

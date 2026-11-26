@@ -13,6 +13,9 @@ using Unity.XR.CoreUtils;
 
 namespace RSL.Telemetry.Headset
 {
+    // RSL.Telemetry.Pose (a sibling namespace) would otherwise shadow UnityEngine.Pose here.
+    using Pose = UnityEngine.Pose;
+
     public class HeadsetPublisher : MonoBehaviour
     {
         public string unityFrame = "vr_origin";
@@ -27,6 +30,19 @@ namespace RSL.Telemetry.Headset
         public InputActionReference handRotationLeft;
         public InputActionReference handPoseRight;
         public InputActionReference handRotationRight;
+
+        [Header("Right hand constraint")]
+        [Tooltip("Selected constraint; it takes effect at the next right-grip clutch engage.")]
+        public HandConstraintMode constraintMode = HandConstraintMode.Free;
+        public string endEffectorFrame = "dynaarm_END_EFFECTOR";
+        [Tooltip("Gripper approach axis in the end-effector frame, in ROS x/y/z, used by Push and Turn.")]
+        public Vector3 toolAxis = new Vector3(0, 1, 0);
+        [Tooltip("Robot command frame whose axes XOnly/YOnly/ZOnly follow.")]
+        public string commandFrame = "control_frame";
+        public string constraintTopic = "/quest/teleop_constraint";
+        public HandConstraint RightHandConstraint { get; } = new HandConstraint();
+        /// <summary>The XR tracking space (vr_origin) that the hand poses and constraint axes are in.</summary>
+        public Transform TrackingSpace => trackingSpace;
 
         // State 0 is checked; TF is the default representation.
         private bool _publishTf = true;
@@ -47,6 +63,11 @@ namespace RSL.Telemetry.Headset
         private UvgRosPublisher<PoseStampedMsg> _posePublisher;
         private UvgRosPublisher<PoseStampedMsg> _leftPosePublisher;
         private UvgRosPublisher<PoseStampedMsg> _rightPosePublisher;
+        private UvgRosPublisher<PoseStampedMsg> _rightRawPosePublisher;
+        private UvgRosPublisher<StringMsg> _constraintPublisher;
+        // Same action and threshold as the robot's clutch (grip button in JoystickManager).
+        private InputAction _clutch;
+        private bool _wasClutched;
         private UvgRosPublisher<TFMessageMsg> _tfPublisher;
         private TFMessageMsg tfMsg;
         private PoseStampedMsg headsetPoseMsg;
@@ -88,6 +109,9 @@ namespace RSL.Telemetry.Headset
             // so a lazy /tf would never open. It is a deliberate fan-in
             // topic; just always publish.
             _tfPublisher = ros.Publish<TFMessageMsg>("/tf");
+            _constraintPublisher = ros.LazyPublish<StringMsg>(constraintTopic);
+            if (InputSystem.actions)
+                _clutch = InputSystem.actions.FindAction("XRI RightHand/Grip");
 
             if (decimatorText != null)
                 decimatorText.text = "TF Decimator: " + _decimator;
@@ -111,7 +135,7 @@ namespace RSL.Telemetry.Headset
 
             // TF publishing (preferred means of poses, but sometimes weird with timing)
             tfMsg = new TFMessageMsg();
-            tfMsg.transforms = new TransformStampedMsg[4];
+            tfMsg.transforms = new TransformStampedMsg[5];
             tfMsg.transforms[0] = new TransformStampedMsg();
             HeaderMsg rootHeader = new HeaderMsg();
             rootHeader.frame_id = rootFrame;
@@ -148,7 +172,11 @@ namespace RSL.Telemetry.Headset
             tfMsg.transforms[3].child_frame_id = handFrameRight;
             tfMsg.transforms[3].transform = new TransformMsg();
 
-
+            // The real right hand, for debugging; transforms[3] carries the constrained virtual hand.
+            tfMsg.transforms[4] = new TransformStampedMsg();
+            tfMsg.transforms[4].header = headsetHeader;
+            tfMsg.transforms[4].child_frame_id = handFrameRight + "_raw";
+            tfMsg.transforms[4].transform = new TransformMsg();
 
             QuaternionMsg quaternion = headsetRotation.action.ReadValue<Quaternion>().To<FLU>();
 
@@ -162,8 +190,16 @@ namespace RSL.Telemetry.Headset
             tfMsg.transforms[2].transform.translation = handPoseLeft.action.ReadValue<Vector3>().To<FLU>();
             tfMsg.transforms[2].transform.rotation = handRotationLeft.action.ReadValue<Quaternion>().To<FLU>();
 
-            tfMsg.transforms[3].transform.translation = handPoseRight.action.ReadValue<Vector3>().To<FLU>();
-            tfMsg.transforms[3].transform.rotation = handRotationRight.action.ReadValue<Quaternion>().To<FLU>();
+            Pose rawRight = new Pose(handPoseRight.action.ReadValue<Vector3>(), handRotationRight.action.ReadValue<Quaternion>());
+            if (rawRight.rotation.Equals(default))
+                rawRight.rotation = Quaternion.identity;
+            Pose virtualRight = UpdateRightHandConstraint(rawRight);
+
+            tfMsg.transforms[3].transform.translation = virtualRight.position.To<FLU>();
+            tfMsg.transforms[3].transform.rotation = virtualRight.rotation.To<FLU>();
+
+            tfMsg.transforms[4].transform.translation = rawRight.position.To<FLU>();
+            tfMsg.transforms[4].transform.rotation = rawRight.rotation.To<FLU>();
 
             // Unity defaults to a quaternion with all 0s if the headset/hands arent detected, if this happens we set the identity quaternion
             for(int i = 0; i < tfMsg.transforms.Length; i++)
@@ -180,14 +216,59 @@ namespace RSL.Telemetry.Headset
                 _posePublisher.Send(headsetPoseMsg);
                 leftHandMsg.pose.position = handPoseLeft.action.ReadValue<Vector3>().To<FLU>();
                 leftHandMsg.pose.orientation = tfMsg.transforms[2].transform.rotation;
-                rightHandMsg.pose.position = handPoseRight.action.ReadValue<Vector3>().To<FLU>();
+                rightHandMsg.pose.position = virtualRight.position.To<FLU>();
                 rightHandMsg.pose.orientation = tfMsg.transforms[3].transform.rotation;
+                var rightRawMsg = new PoseStampedMsg { header = headsetHeader };
+                rightRawMsg.pose.position = rawRight.position.To<FLU>();
+                rightRawMsg.pose.orientation = tfMsg.transforms[4].transform.rotation;
                 _leftPosePublisher.Send(leftHandMsg);
                 _rightPosePublisher.Send(rightHandMsg);
+                _rightRawPosePublisher.Send(rightRawMsg);
             }
 
             if (_publishTf)
                 _tfPublisher.Send(tfMsg);
+            _constraintPublisher.Send(new StringMsg(RightHandConstraint.Mode.ToString()));
+        }
+
+        // Latches the selected mode and its axis on each clutch engage, then maps the real hand to the virtual one.
+        Pose UpdateRightHandConstraint(Pose rawRight)
+        {
+            bool clutched = _clutch != null && _clutch.ReadValue<float>() > 0.5f;
+            if (clutched && !_wasClutched)
+                RightHandConstraint.Engage(rawRight, constraintMode, ConstraintAxis(constraintMode));
+            _wasClutched = clutched;
+            return RightHandConstraint.Apply(rawRight);
+        }
+
+        // The mode's axis in tracking space, or zero (motion locked) when the mode has none or its frame is missing.
+        Vector3 ConstraintAxis(HandConstraintMode mode)
+        {
+            (string frame, Vector3 axisInFrame) = mode switch
+            {
+                HandConstraintMode.Push or HandConstraintMode.Turn => (endEffectorFrame, toolAxis),
+                HandConstraintMode.XOnly => (commandFrame, new Vector3(1, 0, 0)),
+                HandConstraintMode.YOnly => (commandFrame, new Vector3(0, 1, 0)),
+                HandConstraintMode.ZOnly => (commandFrame, new Vector3(0, 0, 1)),
+                _ => (null, Vector3.zero),
+            };
+            if (frame == null) return Vector3.zero;
+
+            Transform frameTransform = FindTfFrame(frame);
+            if (frameTransform == null)
+            {
+                Debug.LogWarning($"HeadsetPublisher: frame '{frame}' not in /tf, {mode} locks the hand until the next clutch");
+                return Vector3.zero;
+            }
+            Vector3 axisInWorld = frameTransform.TransformDirection(FLU.ConvertToRUF(axisInFrame));
+            return trackingSpace != null ? trackingSpace.InverseTransformDirection(axisInWorld) : axisInWorld;
+        }
+
+        /// <summary>The scene transform of a /tf frame, or null if the frame has not been received.</summary>
+        public static Transform FindTfFrame(string frame)
+        {
+            TF2Stream stream = TF2System.GetOrCreateInstance().GetTransformStream(frame);
+            return stream?.Parent != null && stream.GameObject != null ? stream.GameObject.transform : null;
         }
 
         bool EnsurePosePublishers()
@@ -201,6 +282,8 @@ namespace RSL.Telemetry.Headset
                     _posePublisher = ros.Publish<PoseStampedMsg>(poseTopic + "/headset");
                 if (_leftPosePublisher == null)
                     _leftPosePublisher = ros.Publish<PoseStampedMsg>(poseTopic + "/hand_left");
+                if (_rightRawPosePublisher == null)
+                    _rightRawPosePublisher = ros.Publish<PoseStampedMsg>(poseTopic + "/hand_right_raw");
                 _rightPosePublisher = ros.Publish<PoseStampedMsg>(poseTopic + "/hand_right");
                 return true;
             }

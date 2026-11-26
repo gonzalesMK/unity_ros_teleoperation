@@ -13869,6 +13869,8 @@ GameObject:
   - component: {fileID: 887017025970902625}
   - component: {fileID: 5129249704732840146}
   - component: {fileID: 8590016247779931717}
+  - component: {fileID: 3150735964287613427}
+  - component: {fileID: 6024418813350529194}
   m_Layer: 0
   m_Name: Wifi
   m_TagString: Untagged
@@ -21209,3 +21211,28 @@ RectTransform:
   m_CorrespondingSourceObject: {fileID: 2288199041461876305, guid: 93bbe28f03dc50e44a2002073e8a748f, type: 3}
   m_PrefabInstance: {fileID: 8697546260706000962}
   m_PrefabAsset: {fileID: 0}
+--- !u!114 &3150735964287613427
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 7671091247606790922}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 7a0f02be62e242e8842c45c29c4ea203, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+--- !u!114 &6024418813350529194
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 7671091247606790922}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: b70bd1001d594b14bb7bdcb8ac019234, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  lineMaterial: {fileID: 10306, guid: 0000000000000000f000000000000000, type: 0}
